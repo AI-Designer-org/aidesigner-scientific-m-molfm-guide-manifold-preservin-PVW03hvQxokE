@@ -1,0 +1,225 @@
+{
+  "task_level": "level_1",
+  "domain": "GenAI, Graph ML, Scientific ML",
+  "upstream_contract_present": true,
+  "contract_traceability": [
+    "research/research_synthesis.md — Gap A (off-manifold drift), Gap C (flow matching guidance), novelty claims, baseline/evaluation requirements, blocking unknowns",
+    "architect/architecture.md — traceability table (10 rows mapping contract items to architecture decisions), 9 named ablations, falsification criteria",
+    "coder/*.py — full implementation of DeFoG backbone, property predictor, manifold projection, guidance composer, guided sampler, evaluation metrics"
+  ],
+  "baseline_status": [
+    {
+      "name": "Unconditional DeFoG on MOSES",
+      "status": "implemented",
+      "files": ["model.py (FullModel.backbone_step)", "backbone.py (DeFoGDenoiser)", "flow_matching.py (flow_matching_loss)"],
+      "validation": "test_model.py::TestShapes, TestGradients, TestGenAIBenchmarks",
+      "reproducible_published": "TODO: unverified — needs trained weights to match DeFoG paper's 92.8% validity on MOSES"
+    },
+    {
+      "name": "Classifier-free guidance (DiGress-adapted)",
+      "status": "not_implemented",
+      "notes": "The implementation uses gradient-based guidance from property predictors, not CFG. CFG would require conditional training of the backbone. The research contract lists CFG as a baseline but the architect chose gradient-based guidance as the main method."
+    },
+    {
+      "name": "Post-hoc filtering",
+      "status": "partially_implemented",
+      "files": ["eval.py (MetricsCollector evaluates property attainment)"],
+      "notes": "Post-hoc filtering pipeline (generate unconditionally, filter by threshold) is not integrated into the sampling loop but the evaluation infrastructure supports computing the threshold-based metrics needed for this baseline."
+    },
+    {
+      "name": "OOD evaluation (scaffold-split)",
+      "status": "configurable",
+      "files": ["config.py (EvalConfig.split='scaffold', EvalConfig.ood_eval=True)"],
+      "notes": "Config supports scaffold split and OOD evaluation toggle. Actual scaffold-split dataset loading not implemented; requires dataset preprocessing."
+    }
+  ],
+  "claim_status_summary": {
+    "grounded": [
+      "DeFoG achieves SOTA unconditional discrete graph generation at 5-10% of diffusion steps",
+      "CSGD enables composable guidance for score-based graph diffusion",
+      "DIST and ACE document off-manifold drift and path collapse during guidance",
+      "IC-MOL is first to combine invariant learning with diffusion for OOD molecular generation",
+      "SCOPE-Bench shows scaffold-split evaluation reveals 8x degradation in 3D models"
+    ],
+    "hypothesis": [
+      "Manifold projection through graph-validity constraints integrates with flow matching sampling without destroying conditioning signal",
+      "Composable multi-objective guidance for discrete flow matching yields Pareto-optimal property tradeoffs",
+      "Few-step (5%) generation is steerable by property predictors on partially noised graphs"
+    ],
+    "TODO_unverified": [
+      "Whether a unified benchmark for guided molecular graph generation (covering validity, property satisfaction, diversity, OOD robustness, and sampling efficiency simultaneously) exists or needs to be constructed",
+      "Whether scaffold-split evaluation of guided generation reveals a fundamentally different failure mode from random-split evaluation",
+      "Reproducibility of DeFoG published results (92.8% validity on MOSES) requires trained weights"
+    ]
+  },
+  "scores": {
+    "novelty": {
+      "score": 4,
+      "evidence": [
+        "Gap analysis in research/research_synthesis.md identifies 5 novelty gaps, all grounded in contemporary literature (2025-2026)",
+        "DeFoG (ICML 2025 Oral) explicitly leaves guidance as future work — the core direction is well-motivated",
+        "DIST/ACE corrective sampling for continuous 3D diffusion is analogous but not applied to discrete graph flow matching",
+        "Architecture design (guidance.composition + manifold.projection + ramped schedule) is novel as a combination"
+      ],
+      "concerns": [
+        "Gradient-based guidance through backbone hidden states is methodologically analogous to classifier guidance in diffusion models — novelty is in the domain adaptation and manifold projection, not the guidance mechanism itself",
+        "No prior art search on 'discrete flow matching guidance' since DeFoG (May 2025) — there may be concurrent work"
+      ]
+    },
+    "experimental_comprehensiveness": {
+      "score": 3,
+      "evidence": [
+        "20 smoke tests in coder/smoke_test.py covering config creation, backbone forward, loss, gradients, both predictor architectures, manifold projection, unconditional sampling, guided sampling, flow noising, flow update, guidance composer, edge-biased attention, timestep embedding, prior sampling, gradient checkpointing, bf16, and full-model training steps",
+        "pytest suite (test_model.py) with 30+ tests organized into 7 test classes covering shapes, gradients, GenAI properties, Graph ML properties, SciML properties, numerical stability, and domain-specific benchmarks",
+        "9 named ablations in run_ablations.py with hypothesis, expected outcome, and architect reference for each",
+        "3 profiling modes (forward, train, guided_sampling) in profile_model.py"
+      ],
+      "concerns": [
+        "DeFoG published baseline not reproduced (requires trained weights — the implementation supports it but no trained checkpoint is provided)",
+        "Classifier-free guidance baseline (DiGress adaptation) not implemented",
+        "OOD scaffold-split evaluation pipeline not fully implemented (dataset preprocessing missing)",
+        "FCD metric requires FCD library and ChemNet — not wired into eval pipeline",
+        "No synthetic benchmark tasks (copying, associative recall, induction heads) — these are LM-domain tasks not applicable to molecular generation"
+      ]
+    },
+    "theoretical_foundation": {
+      "score": 3,
+      "evidence": [
+        "CTMC flow matching theory is correctly implemented (linear interpolation between data and prior, probability-flow ODE update)",
+        "Guidance gradient composition uses correct gradient-through-softmax formulation",
+        "Manifold projection uses chemically grounded valence constraints (standard atom valences from chemistry)",
+        "Ramped projection schedule motivated by denoising process intuition"
+      ],
+      "concerns": [
+        "No formal proof that manifold projection preserves the flow matching marginal distribution (the 'manifold-preserving' claim is empirical)",
+        "Gradient guidance formulation lacks theoretical analysis of how perturbation magnitude affects the flow ODE trajectory",
+        "The product-of-experts composition variant uses an ad-hoc 1/sqrt(N) scaling rather than a principled derivation",
+        "No formal analysis of the 'dense-concentrated' property of molecular distributions claimed in DIST"
+      ]
+    },
+    "result_analysis": {
+      "score": 2,
+      "evidence": [
+        "Smoke tests verify basic numerical properties (shapes, gradients flow, no NaN, bf16 compatibility)",
+        "Manifold projection ramp schedule empirically verified (stronger at low noise)",
+        "Flow update bias direction verified (probability moves toward predicted clean distribution)",
+        "Guidance composer normalization empirically characterized (unnormalized gradients dominated by large-scale properties)"
+      ],
+      "concerns": [
+        "No quantitative results on the central claim: validity rate, property satisfaction, FCD, diversity, OOD gap, or Pareto frontier",
+        "No ablation results — run_ablations.py is designed but has not been executed with trained models",
+        "No comparison to baselines (unconditional DeFoG, post-hoc filtering, CFG)",
+        "Docking score guidance listed in config but not implemented (docking predictor head is absent)"
+      ]
+    },
+    "implementation_reproducibility": {
+      "score": 4,
+      "evidence": [
+        "All configs are fully specified dataclasses with defaults, enabling deterministic reconstruction",
+        "20 smoke tests run with `python coder/smoke_test.py` — all pass (see coder/.done)",
+        "pytest suite structured for CI: `pytest validator/test_model.py -v`",
+        "Ablation runner supports `--dry-run`, `--fast`, and per-ablation execution",
+        "Profiling script supports 3 modes with configurable batch size and iterations",
+        "All random operations use seeded RNG (seed=42 in FullModelConfig)"
+      ],
+      "concerns": [
+        "Smoke tests use small config (d_model=64, n_layers=2) — full-scale (d_model=256, n_layers=6) behavior may differ",
+        "Full reproducibility requires: (1) RDKit for validity checking, (2) trained weights for DeFoG backbone, (3) trained weights for property predictors",
+        "FCD evaluation requires external dependencies (ChemNet model) not packaged"
+      ]
+    },
+    "writing_readiness": {
+      "score": 3,
+      "evidence": [
+        "Architecture document is comprehensive (architecture.md — 1200+ lines with ASCII diagrams, pseudocode, inductive bias statements)",
+        "Research synthesis provides a thorough literature review with 10+ key papers, complexity table, and landscape summary",
+        "All files have detailed docstrings explaining design choices and shape conventions",
+        "Config dataclasses include property descriptions and inline comments"
+      ],
+      "concerns": [
+        "No experiment results section — the thesis would need to report actual metrics from trained models",
+        "No related work section organized for thesis readability (currently organized as gap analysis)",
+        "No figures generated — ASCII diagrams are sufficient for development but not publication-ready",
+        "The scaffold-split OOD narrative is motivated (SCOPE-Bench) but no OOD results exist yet"
+      ]
+    }
+  },
+  "blocking_gaps": [
+    {
+      "code": "baseline_not_beaten",
+      "description": "DeFoG published baseline (92.8% validity on MOSES) has not been reproduced. Without this, the central comparison is missing."
+    },
+    {
+      "code": "baseline_not_beaten",
+      "description": "Classifier-free guidance baseline (DiGress adaptation) not implemented. The proposed method needs to beat CFG to demonstrate value."
+    },
+    {
+      "code": "coverage_gap",
+      "description": "No quantitative results from trained models. All tests verify numerical correctness but do not measure validity, property satisfaction, FCD, or diversity."
+    },
+    {
+      "code": "claim_not_grounded",
+      "description": "Core novelty claim ('manifold projection improves validity') has no empirical support — only implementation exists."
+    },
+    {
+      "code": "novelty_unverified",
+      "description": "No search for concurrent work on discrete flow matching guidance since DeFoG (ICML 2025 Oral, May 2025). The field moves quickly."
+    },
+    {
+      "code": "ablation_missing",
+      "description": "All 9 named ablations are defined but have not been executed. Critical: 'no_projection' ablation directly tests the core claim."
+    },
+    {
+      "code": "benchmark_not_executable",
+      "description": "FCD metric requires external ChemNet model not packaged in the codebase."
+    },
+    {
+      "code": "benchmark_not_executable",
+      "description": "Scaffold-split OOD evaluation requires dataset preprocessing not yet implemented."
+    }
+  ],
+  "recommended_next_experiments": [
+    {
+ "priority": 1,
+      "experiment": "Reproduce DeFoG unconditional results on MOSES",
+      "rationale": "Establishes that the backbone implementation matches published SOTA. Required before any guidance experiments are meaningful.",
+      "success_criterion": "Validity >= 92.8%, FCD within 0.1 of published value"
+    },
+    {
+      "priority": 2,
+      "experiment": "Run 'no_projection' and 'no_guidance' ablations",
+      "rationale": "Directly tests both core claims: (1) manifold projection improves validity, (2) guidance improves property satisfaction. These are the minimum experiments for the thesis.",
+      "success_criterion": "Validity drops >=10% with no_projection; property attainment drops with no_guidance"
+    },
+    {
+      "priority": 3,
+      "experiment": "Train property predictor on multi-noise levels and evaluate guidance effectiveness",
+      "rationale": "Tests the blocking unknown: can a GNN predictor trained on partially noised graphs provide informative gradients?",
+      "success_criterion": "Guidance-guided samples show higher property attainment than unconditional at 5-10% sampling steps"
+    },
+    {
+      "priority": 4,
+      "experiment": "Sampling steps sweep (10, 25, 50, 100, 200)",
+      "rationale": "Tests the blocking unknown about few-step steerability. Characterizes the speed-quality tradeoff.",
+      "success_criterion": "Property attainment increases with more steps; diminishing returns beyond 100"
+    },
+    {
+      "priority": 5,
+      "experiment": "Single-objective vs. multi-objective Pareto frontier",
+      "rationale": "Tests the composability claim: does combining QED + SA + LogP guidance yield worse results than optimizing each individually?",
+      "success_criterion": "Multi-objective guidance achieves Pareto-dominant or Pareto-comparable tradeoffs vs. single-objective"
+    },
+    {
+      "priority": 6,
+      "experiment": "Implement CFG baseline and compare",
+      "rationale": "Without CFG comparison, the thesis cannot claim that manifold-projected guidance is better than existing approaches.",
+      "success_criterion": "Manifold-projected guidance achieves higher validity than CFG at equivalent property attainment"
+    },
+    {
+      "priority": 7,
+      "experiment": "Implement scaffold-split OOD evaluation",
+      "rationale": "Required by research contract. Without OOD evaluation, the thesis misses a key differentiator from existing work.",
+      "success_criterion": "OOD validity gap < 10% for manifold-projected guidance vs. > 20% for CFG"
+    }
+  ]
+}
