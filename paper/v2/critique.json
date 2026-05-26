@@ -1,0 +1,31 @@
+{
+  "verdict": "needs_revision",
+  "iteration": 2,
+  "summary": "The revision fixes the main factual overstatements from iteration 1 and is much better aligned with the design-artifact scope. One major issue remains: the paper still states an expressiveness conclusion that is stronger than what the implemented synthetic proxy test can actually support.",
+  "issues": [
+    {
+      "id": "i_06",
+      "severity": "major",
+      "category": "claims",
+      "location": "Discussion, Section 5.1 'Expressiveness', sentence claiming the backbone can distinguish non-isomorphic graphs that are indistinguishable under the 1-Weisfeiler-Lehman test '(e.g., path vs. star graphs)'",
+      "problem": "The cited synthetic benchmark only checks that path and star graphs produce different outputs. Path vs. star are already distinguishable by 1-WL, so this test does not support the stronger claim of expressiveness beyond standard MPNNs or distinguishability of graphs that 1-WL cannot separate.",
+      "suggested_fix": "Narrow the statement to the grounded claim that the backbone distinguishes two non-isomorphic toy graphs in the synthetic proxy test, or replace the example/test with one that actually demonstrates separation beyond 1-WL if such evidence exists in the artifacts.",
+      "persisted_from_previous": false
+    }
+  ],
+  "scope_check": {
+    "overstates_empirical_results": false,
+    "claims_sota_without_numbers": false,
+    "relabels_synthetic_as_real": false,
+    "demands_trained_model_results": false,
+    "ignores_research_eval_gaps": false,
+    "states_unverified_claim_as_fact": true,
+    "claims_baseline_superiority_without_coverage": false
+  },
+  "stats": {
+    "blockers": 0,
+    "majors": 1,
+    "minors": 0,
+    "nits": 0
+  }
+}

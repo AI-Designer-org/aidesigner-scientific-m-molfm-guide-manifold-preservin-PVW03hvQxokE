@@ -1,0 +1,67 @@
+{
+  "verdict": "needs_revision",
+  "iteration": 1,
+  "summary": "The draft is well scoped as a design-artifact paper and generally respects the no-trained-results contract, but it still contains several factually unsupported or contradicted statements about implemented components and benchmarked behaviors that should be narrowed or corrected before submission.",
+  "issues": [
+    {
+      "id": "i_01",
+      "severity": "major",
+      "category": "research_eval",
+      "location": "Section 4.4 'Ablation Structure', Table 4, rows 'No projection', 'No guidance', 'Sampling steps 10, 25, 100', 'Separate GNN', 'Clean-only training', 'No gradient norm', 'Constant ramp'",
+      "problem": "The table presents specific expected empirical deltas (e.g., 'Validity drops >= 10%', 'Property attainment drops', 'Property attainment \u2191 with steps') even though experiment_coverage.md and claim_grounding.md mark all nine ablations as defined but not executed. These outcomes are hypotheses, not results.",
+      "suggested_fix": "Rewrite the rightmost column to explicitly label these entries as hypotheses or predicted outcomes, or remove the quantitative/causal expectations entirely until trained ablations are run.",
+      "persisted_from_previous": false
+    },
+    {
+      "id": "i_02",
+      "severity": "major",
+      "category": "factual",
+      "location": "Section 3.3 'Guidance composer', final sentence; Section 5.1 'Gradient dynamics'; Abstract, sentence describing 'composable multi-objective steering' if intended as fully implemented",
+      "problem": "The paper says the composer supports three strategies including 'pareto_moo', but coder/guidance.py implements _pareto_moo as a placeholder that simply calls weighted_sum. Presenting it as a supported strategy overstates the implementation.",
+      "suggested_fix": "State explicitly that weighted_sum is implemented, product_of_experts is a scaled variant, and pareto_moo is a placeholder hook rather than an implemented Pareto optimizer.",
+      "persisted_from_previous": false
+    },
+    {
+      "id": "i_03",
+      "severity": "major",
+      "category": "factual",
+      "location": "Introduction, paragraph 4; Section 3.3 'Manifold projection'; Discussion, Limitations bullet on theoretical analysis",
+      "problem": "The paper repeatedly states that the projection enforces or includes charge neutrality, but coder/guidance.py shows charge-neutrality handling is only a placeholder ('pass') and documenter/ARCHITECTURE.md explicitly notes charge neutrality is not implemented. This is a direct mismatch with the artifacts.",
+      "suggested_fix": "Remove charge neutrality from all implemented-component descriptions, or relabel it as planned/future work and keep only the actually implemented constraints (valence, ring-strain heuristic, sanity prior).",
+      "persisted_from_previous": false
+    },
+    {
+      "id": "i_04",
+      "severity": "major",
+      "category": "factual",
+      "location": "Results, Section 4.3 'Synthetic Micro-Benchmarks', Table 3, row 'Guidance normalization'; Discussion, Section 5.1 'Gradient dynamics'",
+      "problem": "The draft claims normalization keeps the scale ratio '<20x', but validator/test_model.py computes norm_ratio = comp_unnorm.norm() / comp_norm.norm() and only asserts it is <20. This does not establish the paper's stated per-property composed-gradient ratio, and the exact '57x' vs '<20x' phrasing is not grounded by the cited test implementation.",
+      "suggested_fix": "Either report only the grounded qualitative finding ('normalization reduces scale domination and passes the <20 test threshold') or add the exact measurement procedure/source if those numbers were actually logged elsewhere.",
+      "persisted_from_previous": false
+    },
+    {
+      "id": "i_05",
+      "severity": "minor",
+      "category": "factual",
+      "location": "Related Work, final sentence of Section 2.3; Discussion, Section 5.3 first sentence",
+      "problem": "The paper says it provides 'the first guidance framework for discrete graph flow matching'. claim_grounding.md only marks the corresponding novelty claim as grounded with an explicit caveat that the negative claim needs an updated concurrent-work search. As written, the sentence is too categorical relative to the artifact record.",
+      "suggested_fix": "Soften to 'to our knowledge' and note that this positioning is based on the literature review available in the research synthesis, or remove 'first'.",
+      "persisted_from_previous": false
+    }
+  ],
+  "scope_check": {
+    "overstates_empirical_results": false,
+    "claims_sota_without_numbers": false,
+    "relabels_synthetic_as_real": false,
+    "demands_trained_model_results": false,
+    "ignores_research_eval_gaps": false,
+    "states_unverified_claim_as_fact": true,
+    "claims_baseline_superiority_without_coverage": false
+  },
+  "stats": {
+    "blockers": 0,
+    "majors": 4,
+    "minors": 1,
+    "nits": 0
+  }
+}

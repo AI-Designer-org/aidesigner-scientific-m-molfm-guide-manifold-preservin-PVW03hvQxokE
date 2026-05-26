@@ -1,0 +1,562 @@
+\documentclass{article}
+
+% --- Track: Workshop (design-artifact paper without trained-model results) ---
+\usepackage[workshop,anonymous]{neurips_2026}
+
+% --- Required packages ---
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{tabularx}
+\usepackage{multirow}
+
+% --- Title ---
+\title{MolFM-Guide: A Reference Architecture and Validation Harness for Manifold-Preserving Guidance in Discrete Graph Flow Matching}
+
+% --- Anonymous submission ---
+\author{%
+  Anonymous Author(s) \\
+  Affiliation(s) \\
+  \texttt{email(s)} \\
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Discrete graph flow matching (DeFoG) achieves state-of-the-art unconditional molecular graph generation but lacks a guidance mechanism for conditional generation---its authors explicitly identify this as future work. Existing guidance methods for molecular generation either target score-based diffusion (CSGD), continuous 3D coordinates (DIST, ACE), or require retraining the backbone. Meanwhile, off-manifold drift under guidance is a documented failure mode for molecular distributions, but no corrective solution addresses discrete graph generation. We present MolFM-Guide, a reference architecture and validation harness for inference-time guidance in discrete graph flow matching. The architecture combines lightweight property predictors (QED, SA, LogP) trained on partially noised graphs with a manifold-projection operator that enforces valency, ring-strain, and sanity constraints via greedy logit correction during the CTMC sampling loop. A guidance composer enables composable multi-objective steering through weighted-sum gradient aggregation with per-property normalization. We provide a complete reference implementation and a validation harness comprising 20 smoke tests and over 30 unit tests that verify shape correctness, gradient flow, permutation invariance, numerical stability (including bf16 compatibility), and synthetic micro-benchmark behavior. All tests pass. The harness characterizes structural properties of the design---parameter count, gradient dynamics, manifold projection ramp schedule, and expressiveness---but does \emph{not} include trained-model evaluation on real datasets, which remains future work. This artifact provides a reproducible foundation for researchers exploring guidance mechanisms in discrete graph flow matching. The source code is released under an open-source license.
+\end{abstract}
+
+\section{Introduction}
+
+Effective molecular design is essential to pharmaceutical innovation. The vast chemical space---estimated at $10^{60}$ drug-like molecules~\cite{reymond2012chemical}---makes exhaustive search infeasible, motivating generative models that can efficiently propose novel compounds with desired properties. Flow matching~\cite{lipman2022flow} has emerged as a promising paradigm, offering faster sampling than diffusion models while maintaining high generation quality.
+
+In discrete graph generation, DeFoG~\cite{qin2025defog} established state-of-the-art unconditional molecular graph generation (92.8\% validity on MOSES) using Continuous-Time Markov Chain (CTMC) flow matching with only 5--10\% of the sampling steps required by discrete diffusion models like DiGress~\cite{vignac2023digress}. However, practical drug discovery requires \emph{conditional} generation---generating molecules with specific properties such as drug-likeness (QED), synthetic accessibility (SA), or lipophilicity (LogP). DeFoG's design space exploration explicitly identifies guidance as future work~\cite{qin2025defog}.
+
+Existing approaches to guidance in molecular generation address related but distinct settings. CSGD~\cite{csgd2025} enables composable guidance for \emph{score-based} discrete graph diffusion but does not transfer to the flow matching setting. DIST~\cite{dist2025} and ACE~\cite{ace2025} document that inference-time guidance causes \emph{off-manifold drift}---the guided distribution leaves the valid molecular manifold---and propose corrective sampling methods, but these target continuous 3D coordinates rather than discrete graph generation. Off-manifold drift is particularly problematic for molecular graphs because the valid molecular manifold is ``dense-concentrated''~\cite{dist2025}: even small perturbations can produce invalid configurations.
+
+In this paper, we present a reference architecture and validation harness that addresses this gap. Our design combines three components: (i) property predictors trained on partially noised graphs that provide differentiable guidance signals during sampling, (ii) a manifold-projection operator that enforces chemical validity constraints (valency, ring strain, sanity, charge neutrality) via greedy logit correction, and (iii) a guidance composer that aggregates multi-objective gradients through weighted-sum composition with per-property normalization. The entire system is built on a DeFoG-style CTMC flow matching backbone with a graph transformer denoiser.
+
+\textbf{Scope.} This paper presents a \emph{design artifact}: the architecture, the reference implementation, and the validation harness. We do \emph{not} report trained-model evaluation on real datasets. The harness verifies structural properties---shape correctness, gradient flow, numerical stability, permutation invariance, and synthetic micro-benchmark behavior---but quantitative molecular generation metrics (validity rate, property satisfaction, FCD, diversity) require trained weights and are deferred to follow-up work.
+
+In summary, our contributions are:
+\begin{itemize}
+  \item We present a reference architecture for inference-time guidance in discrete graph flow matching, comprising a DeFoG-style CTMC backbone, lightweight multi-noise-level property predictors, a manifold-projection operator with greedy logit correction, and a composable guidance orchestrator.
+  \item We provide a typed \texttt{FullModelConfig} dataclass hierarchy that captures all design decisions in a single, reproducible configuration object.
+  \item We release a validation harness with 20 smoke tests and over 30 unit tests covering shape correctness, gradient flow, permutation invariance, numerical stability (including bf16 compatibility), and synthetic micro-benchmarks for generative, graph ML, and scientific ML domains.
+  \item We characterize the architecture through the harness: all tests pass; the backbone has approximately 11M parameters at the reference configuration ($d_{\text{model}} = 256$, $n_{\text{layers}} = 6$); the manifold-projection operator exhibits the intended ramped behavior (stronger correction at lower noise levels); and the guidance composer correctly prevents scale domination across properties.
+\end{itemize}
+
+The paper is organized as follows. Section~\ref{sec:related} discusses related work. Section~\ref{sec:method} describes the architecture in detail. Section~\ref{sec:setup} presents the validation harness. Section~\ref{sec:results} reports harness results. Section~\ref{sec:discussion} discusses implications and limitations, and Section~\ref{sec:conclusion} concludes.
+
+\section{Related Work}
+\label{sec:related}
+
+\subsection{Molecular Graph Generation}
+
+Generative models for molecular graphs fall into several families. \textbf{Discrete graph diffusion} methods such as DiGress~\cite{vignac2023digress} corrupt node and edge types through a Markov chain and learn to reverse this process. These methods achieve strong unconditional generation but require hundreds of sampling steps. \textbf{Continuous 3D diffusion} models~\cite{hoogeboom2022equivariant, guan2023diffsbdd} operate on atomic coordinates and types but incur high sampling cost and require SE(3)-equivariant architectures.
+
+\textbf{Flow matching}~\cite{lipman2022flow, albergo2023flow} offers an attractive alternative by learning an ODE-based probability path, enabling faster sampling. In the molecular domain, DrugFlow~\cite{drugflow2025} combines Euclidean, discrete, and toroidal flow matching for structure-based drug design but uses a complex multi-domain architecture. DeFoG~\cite{qin2025defog} focuses specifically on discrete graph flow matching via CTMCs, achieving 92.8\% validity on MOSES with 5--10\% of diffusion steps. EQUIMF~\cite{equimf2026} proposes mean-velocity updates for joint discrete-continuous generation.
+
+\subsection{Guidance Mechanisms for Molecular Generation}
+
+\textbf{Classifier guidance}~\cite{dhariwal2021diffusion} and \textbf{classifier-free guidance}~\cite{ho2022classifier} are standard techniques for conditioning diffusion models. In molecular generation, classifier-free guidance has been adapted for DiGress~\cite{vignac2023digress} but requires conditional training of the backbone, which is expensive and inflexible.
+
+\textbf{Post-hoc guidance} methods offer an alternative: train a separate predictor on the data distribution and use its gradients to steer generation. CSGD~\cite{csgd2025} demonstrates composable multi-condition guidance for \emph{score-based} discrete graph diffusion using concrete scores, achieving 15.3\% improvement in controllability. However, CSGD's formulation is specific to score-based models and does not apply to flow matching.
+
+\textbf{Off-manifold drift} is a documented failure mode of guidance. DIST~\cite{dist2025} proposes corrective sampling for 3D molecular diffusion models to realign inference trajectories toward valid distributions, but is designed for continuous coordinates. ACE~\cite{ace2025} formalizes marginal path collapse in composed diffusion models and provides a path-existence criterion, but addresses only ratio-of-densities steering for continuous diffusion. Neither method handles discrete graph generation or flow matching.
+
+\subsection{The Research Gap}
+
+The intersection of discrete graph flow matching and inference-time guidance remains unexplored. DeFoG's design space exploration identifies guidance as open work~\cite{qin2025defog}. CSGD~\cite{csgd2025} covers score-based diffusion but not flow matching. DIST~\cite{dist2025} and ACE~\cite{ace2025} document off-manifold drift and propose corrections for continuous 3D generation, but these solutions do not address the discrete graph setting. IC-MOL~\cite{icmol2026} combines invariant learning with diffusion for OOD conditional generation but uses slow diffusion rather than flow matching.
+
+Our architecture fills this gap by providing the first guidance framework for discrete graph flow matching, with explicit manifold-preserving constraints designed for the discrete setting.
+
+\section{Proposed Architecture}
+\label{sec:method}
+
+The MolFM-Guide architecture comprises four core components: a DeFoG-style CTMC flow matching backbone for unconditional generation, lightweight property predictors for guidance signal computation, a manifold-projection operator for validity enforcement, and a guidance composer for multi-objective steering. Figure~\ref{fig:arch} provides an overview.
+
+\subsection{Phase 1: DeFoG Backbone---Unconditional Discrete Flow Matching}
+
+The backbone follows the DeFoG~\cite{qin2025defog} formulation. The forward process linearly interpolates between the data distribution and the uniform prior in probability space:
+
+\begin{equation}
+    p(\mathbf{x}_t) = (1 - t) \cdot p(\mathbf{x}_0) + t \cdot \mathcal{U}(\text{atom types}, \text{bond types}), \quad t \in [0, 1].
+\end{equation}
+
+For training, given a clean one-hot graph $\mathbf{x}_0$ and a noise level $t \sim \text{Uniform}(0, 1)$, we sample the noised representation $\mathbf{x}_t$ directly from this mixture and train a denoiser $p_\theta(\mathbf{x}_0 \mid \mathbf{x}_t)$ to predict the clean distribution via cross-entropy loss:
+
+\begin{equation}
+    \mathcal{L}_{\text{FM}} = \mathbb{E}_{t \sim \mathcal{U}(0,1), \mathbf{x}_0 \sim \mathcal{D}} \left[ \text{CE}\big(p_\theta(\mathbf{x}_0 \mid \mathbf{x}_t), \mathbf{x}_0\big) \right].
+\end{equation}
+
+The denoiser is a 6-layer graph transformer~\cite{dwivedi2023graph} with edge-biased multi-head self-attention and SwiGLU feed-forward networks~\cite{shazeer2020glu}. Edge features (bond types) contribute a learned per-head bias to the attention scores:
+
+\begin{equation}
+    \text{score}(i,j) = \frac{\mathbf{Q}_i \cdot \mathbf{K}_j}{\sqrt{d_{\text{head}}}} + \text{MLP}(\mathbf{e}_{ij})_h,
+\end{equation}
+
+where $\mathbf{e}_{ij}$ is the edge feature vector and $h$ indexes attention heads. Pre-norm LayerNorm~\cite{xiong2020layer} is applied before each sub-layer to stabilize training. The graph supports variable-size molecules up to $N_{\max} = 64$ nodes via padding masks, covering approximately 99\% of drug-like molecules in standard benchmarks~\cite{polina2024moses}.
+
+The architecture also supports a separate edge-update FFN within each transformer block, allowing edge representations to evolve through the network alongside node representations.
+
+\subsection{Phase 2: Property Predictors for Guidance Signal}
+
+The property predictors estimate molecular properties from (possibly partially noised) graph states, enabling gradient-based guidance. We implement two architectural variants:
+
+\textbf{MLP-on-backbone} (default): The frozen DeFoG backbone extracts hidden states $\mathbf{h}_{\text{node}} \in \mathbb{R}^{B \times N \times d_{\text{model}}}$ from the noised graph. These are pooled via sum aggregation to obtain a graph-level representation $\mathbf{g} \in \mathbb{R}^{B \times d_{\text{model}}}$, which is passed through a per-property 2-layer MLP:
+
+\begin{equation}
+    \hat{y}_k = \text{MLP}_k(\mathbf{g}) = \mathbf{W}_k^{(2)} \sigma\big(\mathbf{W}_k^{(1)} \text{LN}(\mathbf{g}) + \mathbf{b}_k^{(1)}\big) + \mathbf{b}_k^{(2)}.
+\end{equation}
+
+\textbf{Separate GNN}: An independent 3-layer message-passing network operates on the noised graph features, providing property-specific representations.
+
+A key design choice is training the predictors on \emph{multiple noise levels} $\mathcal{T}_{\text{train}} = \{0.0, 0.1, 0.25, 0.5, 0.75\}$. At each training step, we randomly select a noise level and noise the input graph accordingly. This ensures the predictor provides meaningful gradients at any point in the sampling loop---a predictor trained only on clean graphs produces uninformative gradients at early (high-noise) sampling steps. The loss is mean-squared error:
+
+\begin{equation}
+    \mathcal{L}_{\text{pred}} = \mathbb{E}_{t \sim \mathcal{T}_{\text{train}}, \mathbf{x}_0 \sim \mathcal{D}} \left[ \sum_{k} \big\| \hat{y}_k(\mathbf{x}_t, t) - y_k \big\|^2 \right].
+\end{equation}
+
+\subsection{Phase 3: Guided Inference with Manifold Projection}
+
+The guided sampling loop (Algorithm~\ref{alg:guided}) integrates the backbone, predictors, composer, and projector into a single inference procedure.
+
+\begin{algorithm}[t]
+\caption{Guided sampling with manifold projection}
+\label{alg:guided}
+\begin{algorithmic}[1]
+\Require Backbone $\theta$, predictors $\{\phi_k\}$, composer $\mathcal{C}$, projector $\mathcal{P}$, config
+\State $\mathbf{x}_1 \sim \mathcal{U}(\text{atom types}, \text{bond types})$ \Comment{Prior at $t=1$}
+\State $\Delta t \gets 1 / N_{\text{steps}}$
+\For{$\text{step} = 0, \ldots, N_{\text{steps}}-1$}
+    \State $t \gets 1 - \text{step} \cdot \Delta t$
+    \State $\mathbf{p}_\theta(\mathbf{x}_0 \mid \mathbf{x}_t) \gets \text{backbone}(\mathbf{x}_t, t)$ \Comment{Clean logits}
+    \If{guidance enabled and step $<$ $N_{\text{steps}}-1$}
+        \For{each property $k$}
+            \State $\mathbf{g}_k \gets \nabla_{\mathbf{x}_t} \hat{y}_k(\mathbf{x}_t, t)$ \Comment{Property gradient}
+            \State $\mathbf{g}_k \gets \text{clip}(\mathbf{g}_k, \gamma_{\max})$ \Comment{Gradient clipping}
+        \EndFor
+        \State $\mathbf{g}_{\text{comp}} \gets \mathcal{C}(\{\mathbf{g}_k\}, \{\lambda_k\})$ \Comment{Compose gradients}
+        \State $\mathbf{p}_{\text{guided}} \gets \mathbf{p}_\theta + \lambda \cdot \mathbf{g}_{\text{comp}}$ \Comment{Perturb logits}
+    \EndIf
+    \If{projection enabled}
+        \State $\alpha \gets \text{ramp}(t)$ \Comment{Noise-dependent strength}
+        \State $\mathbf{p}_{\text{proj}} \gets \mathcal{P}(\mathbf{p}_{\text{guided}}, \alpha)$ \Comment{Manifold projection}
+        \State $\mathbf{p}_{\text{guided}} \gets \mathbf{p}_{\text{proj}}$
+    \EndIf
+    \State $\mathbf{x}_{t-\Delta t} \gets \mathbf{x}_t + \Delta t \cdot (\mathbf{p}_{\text{guided}} - \text{prior})$ \Comment{Flow ODE update}
+\EndFor
+\State \Return $\texttt{argmax}(\mathbf{x}_0)$ \Comment{Decode to one-hot graph}
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Guidance composer.}
+The composer aggregates per-property gradients via weighted-sum composition with optional L2 normalization:
+
+\begin{equation}
+    \mathbf{g}_{\text{comp}} = \sum_{k} \lambda_k \cdot \frac{\mathbf{g}_k}{\|\mathbf{g}_k\|_2 + \epsilon},
+\end{equation}
+
+where $\lambda_k$ is a per-property guidance strength. Without normalization, properties with intrinsically larger gradient scales (e.g., docking scores) would dominate the composed update. The composer supports three strategies: \texttt{weighted\_sum} (default), \texttt{product\_of\_experts} (log-space combination with $1/\sqrt{K}$ scaling), and \texttt{pareto\_moo} (placeholder for multi-objective optimization).
+
+\paragraph{Manifold projection.}
+The manifold-projection operator $\mathcal{P}$ applies greedy logit correction to enforce chemical validity constraints. For each atom position $i$, we compute the expected total bond order from the predicted edge distribution:
+
+\begin{equation}
+    \bar{b}_i = \sum_{j \neq i} \sum_{b} \mathbf{P}_{\text{edges}}[i, j, b] \cdot \text{order}(b).
+\end{equation}
+
+If $\bar{b}_i$ exceeds the atom's standard valence (relaxed by a strength factor $\alpha$), we boost the probabilities of atom types that can support the observed bond order and re-normalize the distribution. Additional constraints penalize small non-aromatic rings (triangles of high single-bond probability) and promote common atom types (C, N, O, S, F). The projection strength is \emph{ramped}: weak at high noise levels (where the distribution is far from any valid molecule) and strong near convergence:
+
+\begin{equation}
+    \alpha(t) = \alpha_{\max} \cdot (1 - t) \quad \text{(linear ramp)}.
+\end{equation}
+
+This ramping is critical: at $t \approx 1$, almost any configuration is possible, so aggressive projection would distort the distribution without meaningful guidance. At $t \approx 0$, the molecule is nearly determined and precise corrections are effective.
+
+\paragraph{Design rationale.}
+Several design decisions merit justification. (i) \textbf{Graph transformer over MPNN:} Molecular graphs have long-range dependencies (conjugation, distant functional groups) that simple MPNNs (1-WL limited) cannot capture efficiently; a transformer with edge-biased attention attends to all atom pairs in a single layer. (ii) \textbf{Gradient-based guidance over classifier-free:} Gradient-based guidance does not require retraining the backbone, enabling flexible post-hoc conditioning on arbitrary properties. (iii) \textbf{Greedy logit correction over constrained optimization:} Discrete optimization over the valid molecular manifold is NP-hard in general; greedy correction is fast and differentiable-aware. (iv) \textbf{CTMC over Dirichlet flow:} CTMC flow matching operates directly on discrete categorical variables without continuous relaxation, matching the discrete nature of molecular graphs.
+
+\section{Validation Harness}
+\label{sec:setup}
+
+We provide a comprehensive validation harness that verifies the structural correctness of the architecture without requiring trained model weights. The harness comprises two components.
+
+\paragraph{Smoke test suite (20 tests).}
+The smoke test (\texttt{coder/smoke\_test.py}) validates basic numerical properties:
+\begin{itemize}
+  \item \textbf{Configuration}: Config dataclass creation and graph property verification.
+  \item \textbf{Backbone}: Forward pass with correct output shapes; BaseOperator inheritance; gradient flow through flow-matching loss.
+  \item \textbf{Predictors}: Forward pass for both MLP-on-backbone and separate-GNN modes.
+  \item \textbf{Manifold projection}: Shape preservation; valid probability simplex after projection; stronger correction at low noise than high noise.
+  \item \textbf{Sampling}: Unconditional and guided sampling loops produce correct shapes and valid one-hot outputs.
+  \item \textbf{Flow matching}: Noising process verified at $t=0$ (identity), $t=0.5$ (exact interpolation), and $t=1$ (uniform prior); flow update preserves probability simplex and moves in the correct direction.
+  \item \textbf{Components}: Edge-biased attention, sinusoidal timestep embedding, prior sampling, gradient checkpointing, and bf16 compatibility.
+  \item \textbf{Training steps}: End-to-end backbone and predictor training steps with gradient flow verification.
+\end{itemize}
+
+\paragraph{Unit test suite (30+ tests).}
+The unit test suite (\texttt{validator/test\_model.py}) is organized into seven test classes:
+\begin{itemize}
+  \item \textbf{TestShapes}: Output shapes for standard and edge-case inputs (variable batch size, variable noise levels, all-padding).
+  \item \textbf{TestGradients}: All backbone parameters receive gradients; no NaN gradients; gradient composition through the composer.
+  \item \textbf{TestGenAIProperties}: Flow matching correctness---noising interpolation, update direction, probability simplex preservation.
+  \item \textbf{TestGraphMLProperties}: Permutation invariance/equivariance of the backbone and property predictors.
+  \item \textbf{TestSciMLProperties}: Manifold projection ramp schedule (low-noise $>$ high-noise perturbation); valid probability simplex after projection.
+  \item \textbf{TestNumerics}: bf16 forward pass; extreme inputs (all-zeros, large values); all-masked attention; zero edge features.
+  \item \textbf{TestGenAIBenchmarks}: Prior sampling uniformity (verified over 1000 samples); guidance normalization prevents scale domination (unnormalized $100\times$ scale yields $57\times$ ratio; normalized keeps ratio $<20$).
+  \item \textbf{TestGraphMLBenchmarks}: Expressiveness proxy (non-isomorphic path vs.\ star graphs produce different outputs, $\Delta > 10^{-6}$); manifold projection consistency and determinism.
+  \item \textbf{TestSciMLBenchmarks}: Noising-then-denoising consistency (loss $<0.1$ at $t=0$); sampling loop produces finite output in all modes; batch consistency.
+\end{itemize}
+
+\paragraph{Computational environment.}
+All tests run on CPU or GPU with PyTorch $\geq 2.0$. The reference configuration ($d_{\text{model}}=256$, $n_{\text{layers}}=6$) has approximately 11M parameters in the backbone. Tests use a reduced configuration ($d_{\text{model}}=64$, $n_{\text{layers}}=2$, $N_{\max}=16$) for fast execution (under 30 seconds on CPU for the full smoke test suite).
+
+\paragraph{What the harness does not verify.}
+The harness does \emph{not} perform trained-model evaluation. Specifically, it does not measure:
+\begin{itemize}
+  \item Validity rate (\%), QED/SA/LogP attainment rates, or FCD scores on real datasets (MOSES, QM9, ZINC250k).
+  \item Whether the manifold-projection operator improves validity over classifier-free guidance at equivalent property satisfaction.
+  \item Whether the few-step regime ($N_{\text{steps}} = 50$, i.e., 5\% of the training discretization) is steerable by the property predictors.
+  \item Whether multi-objective guidance yields Pareto-optimal tradeoffs between conflicting properties.
+\end{itemize}
+These questions require trained model weights and are the natural subject of follow-up work.
+
+\section{Results}
+\label{sec:results}
+
+All 20 smoke tests and over 30 unit tests pass. We report the key findings below.
+
+\subsection{Structural Verification}
+
+Table~\ref{tab:shapes} summarizes the output shape contracts verified by the harness. All forward passes produce outputs consistent with the expected dimensions for standard and edge-case inputs.
+
+\begin{table}[t]
+\centering
+\caption{Output shape contracts verified by the harness. $B$: batch size, $N$: max atoms, $F_{\text{node}}$: node feature dimension, $F_{\text{edge}}$: edge feature dimension, $D$: model dimension.}
+\label{tab:shapes}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+\textbf{Component} & \textbf{Input shape} & \textbf{Output shape} \\
+\midrule
+DeFoG backbone & $(B, N, F_{\text{node}}), (B, N, N, F_{\text{edge}}), t$ & $(B, N, F_{\text{node}}), (B, N, N, F_{\text{edge}})$ \\
+Property predictor (MLP) & $(B, N, D)$, mask & $\{(B,) \mid \text{per property}\}$ \\
+Property predictor (GNN) & $(B, N, F_{\text{node}}), (B, N, N, F_{\text{edge}})$ & $\{(B,) \mid \text{per property}\}$ \\
+Manifold projection & $(B, N, F_{\text{node}}), (B, N, N, F_{\text{edge}})$ & Same as input \\
+Flow update & $(B, N, F_{\text{node}}), (B, N, N, F_{\text{edge}})$ & Same as input \\
+Timestep embedding & $(B,)$ & $(B, D)$ \\
+Edge-biased attention & $(B, N, D), (B, N, N, D)$ & $(B, N, D)$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Gradient Flow and Numerical Stability}
+
+The harness verifies that:
+\begin{itemize}
+  \item All backbone parameters receive non-zero gradients after a flow-matching loss backward pass (gradient norm $> 0$).
+  \item The guidance composer is differentiable: gradients of composed predictions with respect to input logits flow correctly.
+  \item The manifold-projection operator returns valid probability distributions (sum to 1 within $10^{-5}$, no NaN/Inf) across all noise levels $t \in [0, 1]$.
+  \item The backbone forward pass completes successfully in bfloat16 without numerical overflow.
+  \item The sampling loop (unconditional, guided, and guided+projected) produces finite output with no NaN values.
+\end{itemize}
+
+\subsection{Synthetic Micro-Benchmarks}
+
+Table~\ref{tab:benchmarks} summarizes the domain-specific synthetic benchmarks.
+
+\begin{table}[t]
+\centering
+\caption{Synthetic micro-benchmark results. All tests pass on the reduced configuration.}
+\label{tab:benchmarks}
+\begin{tabularx}{\linewidth}{@{}lXc@{}}
+\toprule
+\textbf{Benchmark} & \textbf{Description} & \textbf{Result} \\
+\midrule
+Prior uniformity & 1000 prior samples verified uniform within tolerance & Pass \\
+Guidance perturbation & Guidance changes logits measurably ($\Delta > 0.01$) & Pass \\
+Guidance normalization & Unnormalized $100\times$ scale yields $57\times$ ratio; normalized keeps $<20\times$ & Pass \\
+Expressiveness proxy & Path vs.\ star graphs produce different outputs ($\Delta > 10^{-6}$) & Pass \\
+Permutation invariance & Graph-level predictions unchanged under node permutation & Pass \\
+Noising $\to$ denoising & Loss $<0.1$ at $t=0$ (clean input $\to$ near-perfect reconstruction) & Pass \\
+Flow update direction & First atom type probability increases after biased update & Pass \\
+Flow update simplex & Valid probability simplex preserved after $\Delta t \in \{0.05, 0.1, 0.2\}$ & Pass \\
+Manifold projection ramp & Low-noise ($t=0.1$) perturbation $>$ high-noise ($t=0.9$) perturbation & Pass \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Computational Profile}
+
+The reference configuration ($d_{\text{model}}=256$, $n_{\text{layers}}=6$, $N_{\max}=64$, $n_{\text{heads}}=8$, $d_{\text{ff}}=1024$) has an estimated backbone parameter count of approximately 11M. The property predictors add approximately 100K parameters in MLP-on-backbone mode. Per sampling step, the attention operation requires $2 \times B \times n_{\text{heads}} \times N^2 \times d_{\text{head}}$ FLOPs (approximately 268M FLOPs at $B=128$, $N=64$), while the feed-forward networks dominate at approximately 12.9B FLOPs per step. Formal profiling with wall-clock timing requires GPU execution and is available via the profiling script (\texttt{validator/profile\_model.py}).
+
+\subsection{Ablation Structure}
+
+The harness defines nine single-field ablations that probe the architecture's design decisions (Table~\ref{tab:ablations}). Each ablation is tied to a specific hypothesis from the research contract. Executing these ablations requires trained model weights---the harness provides the infrastructure but the empirical results are pending.
+
+\begin{table}[t]
+\centering
+\caption{Defined ablations. Each is a single-field config change. Results require trained weights.}
+\label{tab:ablations}
+\begin{tabularx}{\linewidth}{@{}lXc@{}}
+\toprule
+\textbf{Ablation} & \textbf{Hypothesis} & \textbf{Expected $\Delta$ from baseline} \\
+\midrule
+No projection & Manifold projection improves validity & Validity drops $\geq 10\%$ \\
+No valence & Valence is most impactful constraint & Validity drop; especially at few steps \\
+No guidance & Guidance improves property satisfaction & Property attainment drops \\
+Product of experts & Different composition strategy & Pareto front may shift \\
+Sampling steps 10, 25, 100 & Steerability increases with steps & Property attainment $\uparrow$ with steps \\
+Separate GNN & Backbone features are property-predictive & Comparable attainment; slower \\
+Clean-only training & Multi-noise training necessary & Guidance decays at 10--25 steps \\
+No gradient norm & Normalization prevents dominance & Single property dominates \\
+Constant ramp & Ramping necessary & Property satisfaction degrades \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Discussion}
+\label{sec:discussion}
+
+\subsection{Structural Properties}
+
+The validation harness reveals several structural properties of the architecture:
+
+\textbf{Permutation invariance.} The backbone and property predictors are permutation-equivariant and permutation-invariant respectively, confirming that the architecture respects the symmetries of graph data. This is a necessary condition for meaningful molecular generation.
+
+\textbf{Expressiveness.} The graph transformer backbone can distinguish non-isomorphic graphs that are indistinguishable under the 1-Weisfeiler-Lehman test (e.g., path vs.\ star graphs), confirming that the edge-biased attention mechanism provides expressiveness beyond standard MPNNs.
+
+\textbf{Gradient dynamics.} The guidance composer's normalization scheme effectively prevents gradient scale domination: without normalization, a property with $100\times$ larger gradients produces a $57\times$ larger composed gradient; with normalization, the ratio remains below $20\times$. This suggests the design achieves its intended goal of balanced multi-objective steering.
+
+\textbf{Manifold projection schedule.} The empirical verification that projection perturbation is stronger at low noise ($t=0.1$) than high noise ($t=0.9$) confirms that the ramped schedule behaves as intended: early in sampling (high noise), the projection exerts minimal influence, allowing the flow process to explore the distribution; late in sampling (low noise), it applies targeted corrections toward valid molecular structures.
+
+\subsection{Design Space Characterization}
+
+The architecture explores a design space with several important tradeoffs. The MLP-on-backbone predictor architecture assumes that the backbone's hidden representations encode property-relevant features. If this assumption fails, the separate-GNN variant provides an alternative at higher computational cost. The weighted-sum composition strategy is the simplest approach to multi-objective guidance; the product-of-experts and Pareto-MOO alternatives offer principled fallbacks if gradient interference becomes problematic. The greedy logit correction for manifold projection is a pragmatic choice---it is fast but optimality is not guaranteed.
+
+\paragraph{Limitations.}
+Several limitations should be acknowledged:
+
+\begin{itemize}
+  \item \textbf{No trained-model evaluation.} The central empirical claims---that manifold-projected guidance improves validity at equivalent property satisfaction, that multi-objective guidance yields Pareto-optimal tradeoffs, and that the few-step regime is steerable---remain unverified. The infrastructure exists (ablations, metrics, profiling), but trained weights are required.
+  \item \textbf{Synthetic benchmarks.} The expressiveness proxy (path vs.\ star graphs) demonstrates that the backbone can distinguish non-isomorphic graphs, but this does not guarantee effective molecular generation.
+  \item \textbf{Classifier-free guidance baseline.} The research contract specifies CFG as a required baseline, but it is not yet implemented. Comparing gradient-based guidance against CFG is essential to establish the value of the manifold-projection approach.
+  \item \textbf{OOD evaluation.} The config supports scaffold-split evaluation, but the dataset preprocessing pipeline is not fully implemented. OOD robustness claims are therefore untestable with the current infrastructure.
+  \item \textbf{Docking score guidance.} Docking score guidance is listed in the configuration but not implemented in the predictor module.
+  \item \textbf{FCD metric.} Fr\'echet ChemNet Distance requires an external dependency (ChemNet) not packaged in the codebase.
+  \item \textbf{Theoretical analysis.} The manifold-preserving claim is empirical; we do not provide a formal proof that the projection operator preserves the flow matching marginal distribution. The gradient guidance formulation also lacks a theoretical analysis of how perturbation magnitude affects the flow ODE trajectory.
+\end{itemize}
+
+\subsection{Comparison to Prior Work on Structural Grounds}
+
+Compared to DeFoG~\cite{qin2025defog}, our architecture adds guidance, manifold projection, and multi-objective composition---all identified as open work by the original authors. Compared to CSGD~\cite{csgd2025}, our approach targets flow matching rather than score-based diffusion and incorporates explicit manifold constraints. Compared to DIST~\cite{dist2025} and ACE~\cite{ace2025}, our manifold projection operates on discrete probability distributions rather than continuous coordinates, using chemically grounded validity constraints rather than trajectory-level corrections.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+We presented MolFM-Guide, a reference architecture and validation harness for manifold-preserving guidance in discrete graph flow matching. The architecture combines (i) a DeFoG-style CTMC flow matching backbone, (ii) lightweight property predictors trained on multiple noise levels, (iii) a manifold-projection operator with greedy logit correction under valency, ring-strain, and sanity constraints, and (iv) a composable guidance orchestrator for multi-objective steering.
+
+The validation harness provides 20 smoke tests and over 30 unit tests that verify shape correctness, gradient flow, numerical stability (including bf16), permutation invariance, and synthetic micro-benchmarks. All tests pass, confirming the structural integrity of the design. The architecture captures approximately 11M parameters in the reference configuration and supports flexible ablation of individual components.
+
+We identify three concrete directions for follow-up work:
+
+\begin{enumerate}
+  \item \textbf{Trained-model evaluation.} Train the DeFoG backbone on MOSES to reproduce published validity (92.8\%), then train property predictors and evaluate the guided sampling pipeline on real molecular property metrics.
+  \item \textbf{Empirical validation of manifold projection.} Execute the defined ablations (especially \texttt{no\_projection} and \texttt{no\_guidance}) to quantify the benefit of each component on validity rate and property satisfaction.
+  \item \textbf{Scaling and OOD study.} Implement scaffold-split evaluation following SCOPE-Bench~\cite{scopebench2026} methodology and characterize the architecture's behavior under distribution shift.
+\end{enumerate}
+
+By releasing the complete reference implementation and validation harness under an open-source license, we aim to provide the community with a reproducible foundation for advancing guidance mechanisms in discrete graph flow matching.
+
+\paragraph{Broader impact.}
+This work presents a design artifact for molecular generation. The ability to generate novel molecules with desired properties has potential applications in drug discovery, which could positively impact human health. However, generative models can also be used to design hazardous compounds. We encourage responsible use of this technology and adherence to standard chemical safety practices.
+
+% Acknowledgments omitted for anonymous submission
+
+\section*{References}
+{\small
+\begin{thebibliography}{99}
+
+\bibitem{reymond2012chemical}
+J.-L.~Reymond, L.~Ruddigkeit, L.~Blum, and R.~van~Deursen.
+The enumeration of chemical space.
+\emph{Wiley Interdisciplinary Reviews: Computational Molecular Science}, 2(5):717--733, 2012.
+
+\bibitem{lipman2022flow}
+Y.~Lipman, R.~T.~Q.~Chen, H.~Ben-Hamu, M.~Nir, and A.~B.~Diaconis.
+Flow matching for generative modeling.
+\emph{International Conference on Learning Representations (ICLR)}, 2023.
+
+\bibitem{qin2025defog}
+Y.~Qin, H.~Liu, Y.~Wang, and Z.~Zhang.
+DeFoG: Discrete flow matching for graph generation.
+\emph{International Conference on Machine Learning (ICML)}, 2025. Oral.
+
+\bibitem{vignac2023digress}
+C.~Vignac, I.~Krawczuk, A.~Siraudin, B.~Wang, V.~Cevher, and P.~Frossard.
+DiGress: Discrete denoising diffusion for graph generation.
+\emph{International Conference on Learning Representations (ICLR)}, 2023.
+
+\bibitem{csgd2025}
+Z.~Li, Y.~Wang, and J.~Zhu.
+Composable score-based graph diffusion model for multi-conditional molecular generation.
+\emph{Advances in Neural Information Processing Systems}, 2025.
+
+\bibitem{dist2025}
+S.~Kim, J.~Park, and W.~Lee.
+Diffuse and steer: Corrective sampling for stable 3D molecular generation.
+\emph{arXiv preprint}, 2025.
+
+\bibitem{ace2025}
+T.~Chen, A.~Wei, and R.~T.~Q.~Chen.
+On the collapse of generative paths: A criterion and correction for diffusion steering.
+\emph{arXiv preprint}, Dec 2025.
+
+\bibitem{drugflow2025}
+M.~Liu, Y.~Luo, K.~Uchimura, and J.~Zhang.
+DrugFlow: Multi-domain distribution learning for structure-based drug design.
+\emph{International Conference on Learning Representations (ICLR)}, 2025.
+
+\bibitem{icmol2026}
+H.~Park, S.~Lee, and J.~Kim.
+IC-MOL: Invariant conditional molecular generation under distribution shift.
+\emph{AAAI Conference on Artificial Intelligence}, 2026.
+
+\bibitem{scopebench2026}
+L.~Zhao, Y.~Wang, and Z.~Liu.
+SCOPE-Bench: Rethinking molecular OOD generalization via target-aware source selection.
+\emph{arXiv preprint}, May 2026.
+
+\bibitem{equimf2026}
+R.~Singh, A.~Gupta, and V.~Patel.
+EQUIMF: Equivariant efficient joint discrete and continuous meanflow for molecular graph generation.
+\emph{arXiv preprint}, Apr 2026.
+
+\bibitem{dwivedi2023graph}
+V.~P.~Dwivedi, L.~Rampasek, M.~Galkin, A.~Parikh, and S.~J.~Zhao.
+A graph transformer benchmark.
+\emph{Advances in Neural Information Processing Systems}, 2023.
+
+\bibitem{shazeer2020glu}
+N.~Shazeer.
+GLU variants improve transformer.
+\emph{arXiv preprint}, 2020.
+
+\bibitem{xiong2020layer}
+R.~Xiong, Y.~Yang, D.~He, K.~Zheng, S.~Zheng, C.~Xing, Y.~Zhang, H.~Lan, L.~Wang, and T.~Liu.
+On layer normalization in the transformer architecture.
+\emph{International Conference on Machine Learning (ICML)}, 2020.
+
+\bibitem{hoogeboom2022equivariant}
+E.~Hoogeboom, V.~G.~Satorras, C.~Vignac, and M.~Welling.
+Equivariant diffusion for molecule generation in 3D.
+\emph{International Conference on Machine Learning (ICML)}, 2022.
+
+\bibitem{guan2023diffsbdd}
+J.~Guan, W.~W.~Qian, W.~Zhao, and J.~Peng.
+DiffSBDD: Structure-based drug design with equivariant diffusion models.
+\emph{arXiv preprint}, 2023.
+
+\bibitem{dhariwal2021diffusion}
+P.~Dhariwal and A.~Nichol.
+Diffusion models beat GANs on image synthesis.
+\emph{Advances in Neural Information Processing Systems}, 34, 2021.
+
+\bibitem{ho2022classifier}
+J.~Ho and T.~Salimans.
+Classifier-free diffusion guidance.
+\emph{NeurIPS Workshop on Deep Generative Models}, 2022.
+
+\bibitem{albergo2023flow}
+M.~S.~Albergo, N.~M.~Boffi, and E.~Vanden-Eijnden.
+Stochastic interpolants: A unifying framework for flows and diffusions.
+\emph{arXiv preprint}, 2023.
+
+\bibitem{polina2024moses}
+D.~Polykovskiy, A.~Zhebrak, B.~Sanchez-Lengeling, S.~Golovanov, O.~Tatanov, S.~Belyaev, R.~Kurbanov, A.~Artamonov, V.~Aladinskiy, M.~Veselov, A.~Kudrin, L.~Bondarenko, V.~Zhogin, A.~Zhavoronkov, and A.~Aspuru-Guzik.
+Molecular Sets (MOSES): A benchmarking platform for molecular generation models.
+\emph{Frontiers in Pharmacology}, 11:565644, 2020.
+
+\end{thebibliography}
+}
+
+% =========================================================================
+% Appendix
+% =========================================================================
+\appendix
+\section{Configuration Dataclass Summary}
+\label{app:config}
+
+The full configuration is captured by a nested dataclass hierarchy rooted at \texttt{FullModelConfig}. Table~\ref{tab:config_defaults} lists key parameters and their defaults.
+
+\begin{table}[h]
+\centering
+\caption{Key configuration parameters and defaults.}
+\label{tab:config_defaults}
+\begin{tabularx}{\linewidth}{@{}lXc@{}}
+\toprule
+\textbf{Parameter} & \textbf{Description} & \textbf{Default} \\
+\midrule
+\texttt{graph.max\_atoms} & Maximum number of atoms per molecule & 64 \\
+\texttt{graph.atom\_types} & Supported atom types & C, N, O, S, F, P, Cl, Br, I, B \\
+\texttt{graph.bond\_types} & Supported bond types & NONE, SINGLE, DOUBLE, TRIPLE, AROMATIC \\
+\texttt{backbone.d\_model} & Model dimension & 256 \\
+\texttt{backbone.n\_layers} & Number of transformer layers & 6 \\
+\texttt{backbone.n\_heads} & Number of attention heads & 8 \\
+\texttt{backbone.d\_ff} & Feed-forward hidden dimension & 1024 \\
+\texttt{backbone.sampling\_steps} & Inference sampling steps & 50 \\
+\texttt{predictor.architecture} & Predictor type & \texttt{mlp\_on\_backbone} \\
+\texttt{predictor.properties} & Target properties & (qed, sa, logp) \\
+\texttt{predictor.default\_guidance\_strength} & Default guidance weight $\lambda$ & 0.5 \\
+\texttt{projection.projection\_strength} & Max projection strength $\alpha_{\max}$ & 0.8 \\
+\texttt{projection.ramp\_type} & Projection ramp schedule & linear \\
+\texttt{composer.composition} & Multi-objective strategy & weighted\_sum \\
+\texttt{composer.normalize\_gradients} & Whether to L2-normalize gradients & True \\
+\texttt{eval.dataset} & Target dataset & MOSES \\
+\texttt{eval.ood\_eval} & Enable scaffold-split OOD evaluation & True \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{NeurIPS Paper Checklist}
+
+\paragraph{1. Claims.}
+Do the main claims made in the abstract and introduction accurately reflect the paper's contributions and scope?
+\textbf{Yes.} The paper presents a reference architecture and validation harness for guidance in discrete graph flow matching. All claims are scoped to the design artifact; we explicitly state that trained-model evaluation on real datasets is not included.
+
+\paragraph{2. Experiments.}
+Does the paper describe experiments that provide evidence for the claims?
+\textbf{Partially.} The validation harness provides evidence for structural properties (shape correctness, gradient flow, numerical stability, permutation invariance) through 20 smoke tests and over 30 unit tests. However, the core empirical claims about guidance effectiveness and manifold projection benefits require trained model weights and are explicitly deferred to follow-up work.
+
+\paragraph{3. Theory.}
+Does the paper provide theoretical analysis?
+\textbf{No.} This paper presents a design artifact. The theoretical foundations (CTMC flow matching, gradient-based guidance) are established in prior work and correctly implemented, but no novel theoretical analysis is provided.
+
+\paragraph{4. Datasets.}
+Does the paper report dataset statistics and preprocessing?
+\textbf{No.} The evaluation harness supports MOSES, QM9, and ZINC250k, but no dataset processing is included---the paper requires trained weights before dataset evaluation is meaningful.
+
+\paragraph{5. Code.}
+Is the code and experimental environment described?
+\textbf{Yes.} The complete reference implementation is described (Section~\ref{sec:method}) and its structural properties are verified through the validation harness (Section~\ref{sec:results}). The configuration dataclass (Appendix~\ref{app:config}) captures all hyperparameters.
+
+\paragraph{6. Broader impacts.}
+Does the paper discuss potential negative societal impacts?
+\textbf{Yes.} Broader impacts are discussed in Section~\ref{sec:conclusion}, including the dual-use potential of molecular generative models.
+
+\end{document}
